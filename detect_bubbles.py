@@ -5,6 +5,12 @@ Supports OpenVINO optimization for Intel CPUs.
 
 from typing import List, Tuple, Optional, Union, Any
 import numpy as np
+import torch
+
+
+# Auto-detect GPU for inference
+USE_CUDA = torch.cuda.is_available()
+DEVICE = 'cuda' if USE_CUDA else 'cpu'
 
 
 # Type aliases
@@ -93,7 +99,7 @@ def detect_bubbles(
         else:
             model = image_or_model
 
-    results = model(image, conf=conf, verbose=False, device='cpu')[0]
+    results = model(image, conf=conf, verbose=False, device=DEVICE)[0]
     data = results.boxes.data.tolist()
 
     if len(data) <= 1:

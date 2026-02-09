@@ -15,8 +15,17 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 import cv2
+import torch
 
 logger = logging.getLogger(__name__)
+
+# Auto-detect GPU
+USE_CUDA = torch.cuda.is_available()
+DEVICE = 'cuda' if USE_CUDA else 'cpu'
+if USE_CUDA:
+    logger.info(f"OSB Detection: Using CUDA GPU: {torch.cuda.get_device_name(0)}")
+else:
+    logger.info("OSB Detection: Using CPU")
 
 
 @dataclass
@@ -74,14 +83,17 @@ class OSBDetector:
     def __init__(self):
         self._osb_model = None
         self._bubble_model = None
+        self._load_lock = __import__('threading').Lock()
 
     def _load_models(self):
-        """Lazy load the detection models."""
+        """Lazy load the detection models (thread-safe)."""
         if self._osb_model is None:
-            from services import Services
-            self._osb_model = Services.get_osb_yolo()
-            if self._osb_model is None:
-                logger.warning("OSB YOLO model not available")
+            with self._load_lock:
+                if self._osb_model is None:
+                    from services import Services
+                    self._osb_model = Services.get_osb_yolo()
+                    if self._osb_model is None:
+                        logger.warning("OSB YOLO model not available")
 
     def _boxes_overlap(self, box1: Tuple, box2: Tuple) -> bool:
         """Check if two bounding boxes overlap (have non-zero intersection)."""
@@ -186,28 +198,33 @@ class OSBDetector:
                 img_bgr = img_array
 
             # Step 1: Run OSB YOLO to detect ALL text regions
-            logger.info("Running YOLO OSB Text detection...")
-            try:
-                osb_results = self._osb_model.predict(
-                    img_bgr,
-                    conf=confidence,
-                    verbose=False,
-                    device='cpu'
-                )[0]
-            except AttributeError as e:
-                # Handle model compatibility issue with fuse()
-                if "'Conv' object has no attribute 'bn'" in str(e):
-                    logger.warning("Model fuse() failed, retrying without fuse")
-                    # Force reload model without fuse
-                    self._osb_model.model.fuse = lambda verbose=False: None
+            # Check if using OpenVINO GPU wrapper (different API)
+            is_openvino_wrapper = hasattr(self._osb_model, '_compiled_model')
+
+            if is_openvino_wrapper:
+                logger.info("Running YOLO OSB on Intel GPU...")
+                osb_results = self._osb_model(img_bgr, conf=confidence)[0]
+            else:
+                logger.info(f"Running YOLO OSB Text detection on {DEVICE}...")
+                try:
                     osb_results = self._osb_model.predict(
                         img_bgr,
                         conf=confidence,
                         verbose=False,
-                        device='cpu'
+                        device=DEVICE
                     )[0]
-                else:
-                    raise
+                except AttributeError as e:
+                    if "'Conv' object has no attribute 'bn'" in str(e):
+                        logger.warning("Model fuse() failed, retrying without fuse")
+                        self._osb_model.model.fuse = lambda verbose=False: None
+                        osb_results = self._osb_model.predict(
+                            img_bgr,
+                            conf=confidence,
+                            verbose=False,
+                            device=DEVICE
+                        )[0]
+                    else:
+                        raise
 
             if osb_results.boxes is None or len(osb_results.boxes) == 0:
                 logger.info("No text regions detected by OSB YOLO")
@@ -394,13 +411,16 @@ class HybridDetector:
         return sorted(all_regions, key=sort_key)
 
 
-# Singleton instance
+# Singleton instance with thread-safe initialization
 _hybrid_detector = None
+_hybrid_detector_lock = __import__('threading').Lock()
 
 
 def get_hybrid_detector() -> HybridDetector:
-    """Get singleton HybridDetector instance."""
+    """Get singleton HybridDetector instance (thread-safe)."""
     global _hybrid_detector
     if _hybrid_detector is None:
-        _hybrid_detector = HybridDetector()
+        with _hybrid_detector_lock:
+            if _hybrid_detector is None:
+                _hybrid_detector = HybridDetector()
     return _hybrid_detector

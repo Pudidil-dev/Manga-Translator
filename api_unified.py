@@ -20,6 +20,7 @@ from PIL import Image
 from flask import Blueprint, jsonify, request
 
 from services import Services
+from smart_text_renderer import SmartTextRenderer
 
 logger = logging.getLogger(__name__)
 
@@ -435,13 +436,40 @@ def apply_opencv_inpainting(image: np.ndarray, detections: List[Dict]) -> np.nda
 
 def render_text_on_image(
     image: np.ndarray,
-    regions: List[Dict]
+    regions: List[Dict],
+    font_scale: float = 1.0,
+    min_font_size: int = 8,
+    max_font_size: int = 24
 ) -> np.ndarray:
-    """Render translated text onto image."""
-    from PIL import Image, ImageDraw, ImageFont
+    """Render translated text onto image using SmartTextRenderer."""
+    import os
 
-    pil_image = Image.fromarray(image)
-    draw = ImageDraw.Draw(pil_image)
+    # Find font file
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    font_paths = [
+        os.path.join(base_dir, "fonts", "ariali.ttf"),      # Arial Italic - full Unicode
+        os.path.join(base_dir, "fonts", "mangati.ttf"),     # MangaTi
+        os.path.join(base_dir, "fonts", "animeace_i.ttf"),  # AnimeAce - limited charset
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+    ]
+
+    font_path = None
+    for fp in font_paths:
+        if os.path.exists(fp):
+            font_path = fp
+            break
+
+    # Create SmartTextRenderer
+    renderer = SmartTextRenderer(
+        font_path=font_path,
+        font_scale=font_scale,
+        min_font_size=min_font_size,
+        max_font_size=max_font_size
+    )
+
+    # Convert RGB to BGR for OpenCV operations
+    image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
 
     for region in regions:
         text = region.get('tgt_text', '')
@@ -450,51 +478,23 @@ def render_text_on_image(
 
         bbox = region['bbox']
         x, y, w, h = bbox
-        render = region.get('render', {})
+        region_type = region.get('type', 'bubble')
 
-        font_size = render.get('font_size', 14)
+        if region_type == 'osb':
+            # OSB: render with outline
+            image_bgr = renderer.render_osb(image_bgr, (x, y, x + w, y + h), text)
+        else:
+            # Bubble: create contour from bbox and render
+            contour = np.array([
+                [[x, y]],
+                [[x + w, y]],
+                [[x + w, y + h]],
+                [[x, y + h]]
+            ], dtype=np.int32)
+            image_bgr = renderer.render_to_bubble(image_bgr, text, contour)
 
-        try:
-            font = ImageFont.truetype("arial.ttf", font_size)
-        except:
-            font = ImageFont.load_default()
-
-        # Simple center text
-        center_x = x + w // 2
-        center_y = y + h // 2
-
-        # Word wrap
-        words = text.split()
-        lines = []
-        current_line = ""
-        max_width = w * 0.85
-
-        for word in words:
-            test_line = f"{current_line} {word}".strip()
-            bbox_test = draw.textbbox((0, 0), test_line, font=font)
-            if bbox_test[2] - bbox_test[0] <= max_width:
-                current_line = test_line
-            else:
-                if current_line:
-                    lines.append(current_line)
-                current_line = word
-        if current_line:
-            lines.append(current_line)
-
-        # Draw lines
-        line_height = font_size * 1.2
-        total_height = len(lines) * line_height
-        start_y = center_y - total_height / 2
-
-        for i, line in enumerate(lines):
-            bbox_line = draw.textbbox((0, 0), line, font=font)
-            text_width = bbox_line[2] - bbox_line[0]
-            text_x = center_x - text_width / 2
-            text_y = start_y + i * line_height
-
-            draw.text((text_x, text_y), line, fill=(0, 0, 0), font=font)
-
-    return np.array(pil_image)
+    # Convert back to RGB
+    return cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
 
 
 # ============================================================================
@@ -559,6 +559,12 @@ def translate():
     inpaint_method = data.get('inpaint_method', 'opencv')
     render_text_enabled = data.get('render_text', True)
     return_image = data.get('return_image', True)
+
+    # Font settings
+    font_scale = float(data.get('font_scale', 1.0))
+    font_scale = max(0.5, min(2.0, font_scale))
+    min_font_size = int(data.get('min_font_size', 8))
+    max_font_size = int(data.get('max_font_size', 24))
 
     pil_image = Image.fromarray(image_np)
 
@@ -678,7 +684,12 @@ def translate():
     # 7. Text Rendering (optional)
     if render_text_enabled and regions:
         t0 = time.perf_counter()
-        result_image = render_text_on_image(result_image, regions)
+        result_image = render_text_on_image(
+            result_image, regions,
+            font_scale=font_scale,
+            min_font_size=min_font_size,
+            max_font_size=max_font_size
+        )
         timings['render_ms'] = int((time.perf_counter() - t0) * 1000)
 
     # 8. Encode result image
@@ -860,6 +871,11 @@ def finalize_image(
         inpaint_method = options.get('inpaint_method', 'opencv')
         render_text_enabled = options.get('render_text', True)
 
+        # Font settings
+        font_scale = options.get('font_scale', 1.0)
+        min_font_size = options.get('min_font_size', 8)
+        max_font_size = options.get('max_font_size', 24)
+
         # Inpainting
         if use_inpainting and regions:
             image_np = apply_inpainting(image_np, detections, inpaint_method)
@@ -869,7 +885,12 @@ def finalize_image(
             # Add render params
             for region in regions:
                 region['render'] = compute_render_params(region['bbox'], region.get('tgt_text', ''))
-            image_np = render_text_on_image(image_np, regions)
+            image_np = render_text_on_image(
+                image_np, regions,
+                font_scale=font_scale,
+                min_font_size=min_font_size,
+                max_font_size=max_font_size
+            )
 
         # Encode result
         pil_result = Image.fromarray(image_np)
@@ -964,6 +985,10 @@ def batch_translate():
         'use_sam': data.get('use_sam', False),
         'use_advanced': data.get('use_advanced', False),
         'render_text': data.get('render_text', True),
+        # Font settings
+        'font_scale': max(0.5, min(2.0, float(data.get('font_scale', 1.0)))),
+        'min_font_size': int(data.get('min_font_size', 8)),
+        'max_font_size': int(data.get('max_font_size', 24)),
     }
 
     # Preload models before parallel processing to avoid race conditions

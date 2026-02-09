@@ -73,14 +73,14 @@ class ProcessingConfig:
         """
         Realtime mode configuration.
         Target: <1 second processing time.
-        - Basic detection (bubble + OSB)
+        - Basic detection (bubble only, NO OSB for speed)
         - Canvas overlay inpainting
         - No SAM segmentation
         """
         return cls(
             mode="realtime",
             detection=DetectionConfig(
-                enable_osb=True,
+                enable_osb=False,  # Disabled for speed - OSB model is too slow
                 enable_conjoined=False,
             ),
             inpainting=InpaintingConfig(method="canvas"),

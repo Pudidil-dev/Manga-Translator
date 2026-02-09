@@ -16,12 +16,17 @@ from typing import Optional, List, Dict, Any
 
 import cv2
 import numpy as np
+import torch
 from flask import Blueprint, request, jsonify
 from PIL import Image
 
 from services import Services
 from cache import get_translation_cache, get_v2_image_cache
 from bubble_split import split_merged_bubbles, filter_duplicate_regions
+
+# Auto-detect GPU
+USE_CUDA = torch.cuda.is_available()
+DEVICE = 'cuda' if USE_CUDA else 'cpu'
 
 # Try to import advanced detection
 try:
@@ -187,7 +192,7 @@ def translate_viewport():
 
         # Convert RGB to BGR for YOLO
         image_bgr = cv2.cvtColor(image_np, cv2.COLOR_RGB2BGR)
-        results = detector(image_bgr, verbose=False, device='cpu')
+        results = detector(image_bgr, verbose=False, device=DEVICE)
 
         detections = []
         for result in results:

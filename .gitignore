@@ -35,3 +35,9 @@ model/flux/
 model/sam/
 model/manga-ocr/
 *.safetensors
+model/animetext_yolov12x_openvino_model/
+model/yolov8m_seg-speech-bubble_openvino_model/
+model/openvino_cache/
+model/model_int8_openvino_model/openvino_cache/
+model/model_openvino_model/openvino_cache/
+*.blob

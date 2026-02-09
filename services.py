@@ -6,10 +6,12 @@ Auto-detects GPU: NVIDIA CUDA or Intel GPU (via OpenVINO).
 
 import os
 import logging
+import time
 from threading import Lock
 from typing import Optional, Tuple, Dict, Any, List, Union
 import numpy as np
 import torch
+from PIL import Image
 
 logger = logging.getLogger(__name__)
 
@@ -181,31 +183,32 @@ class Services:
     YOLO_MODEL_HF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "yolov8m_seg-speech-bubble.pt")
     YOLO_OPENVINO_FP32 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "model_openvino_model")
     YOLO_OPENVINO_INT8 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "model_int8_openvino_model")
+    YOLO_HF_OPENVINO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "yolov8m_seg-speech-bubble_openvino_model")
     OCR_WORKERS = int(os.getenv("OCR_WORKERS", "4"))
 
     # Advanced detection models (from MangaTranslator/HuggingFace)
     OSB_YOLO_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "animetext_yolov12x.pt")
+    OSB_YOLO_OPENVINO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "animetext_yolov12x_openvino_model")
+    OSB_YOLO_OPENVINO_INT8 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "animetext_yolov12x_int8_openvino_model")
     CONJOINED_YOLO_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "comic-speech-bubble-detector-yolov8m.pt")
+    CONJOINED_YOLO_OPENVINO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "comic-speech-bubble-detector_openvino")
     PANEL_YOLO_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "manga109_panel_yolov11.pt")
     SAM_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "model", "sam")
 
     # Track which model format is loaded
     _yolo_format = None
+    _osb_yolo_format = None
 
     @classmethod
     def get_yolo(cls) -> Optional[Any]:
         """
         Get YOLO model instance (singleton).
-        Priority: HuggingFace model > Legacy model
-        GPU Priority: CUDA GPU > Intel GPU (OpenVINO) > OpenVINO CPU > PyTorch CPU.
+        Priority: Intel GPU (OpenVINO) > CUDA > OpenVINO CPU > PyTorch CPU.
         """
         if cls._yolo is None:
             with cls._yolo_lock:
                 if cls._yolo is None:
-                    from ultralytics import YOLO
-
                     # Determine which model file to use
-                    # Priority: HuggingFace model > Legacy model
                     if os.path.exists(cls.YOLO_MODEL_HF):
                         model_path = cls.YOLO_MODEL_HF
                         logger.info("Using HuggingFace speech bubble model")
@@ -213,32 +216,44 @@ class Services:
                         model_path = cls.YOLO_MODEL
                         logger.info("Using legacy YOLO model")
                     else:
-                        logger.warning("No YOLO model found! Please run: python download_models.py realtime")
+                        logger.warning("No YOLO model found!")
                         return None
 
-                    # Priority: CUDA > Intel GPU > OpenVINO CPU > PyTorch
+                    # Priority 1: Intel GPU via OpenVINO (fastest for your hardware)
+                    if USE_INTEL_GPU:
+                        # Priority: INT8 (fastest) > FP32 > HF model (better quality but slower)
+                        openvino_models = [
+                            cls.YOLO_OPENVINO_INT8,   # 24ms - fastest!
+                            cls.YOLO_OPENVINO_FP32,   # 28ms
+                            cls.YOLO_HF_OPENVINO,     # 156ms - better quality
+                        ]
+                        for ov_model in openvino_models:
+                            if os.path.exists(ov_model):
+                                try:
+                                    from openvino_yolo import OpenVINOYOLO
+                                    logger.info(f"Loading YOLO on Intel GPU ({INTEL_GPU_NAME})")
+                                    cls._yolo = OpenVINOYOLO(
+                                        model_path=ov_model,
+                                        device="GPU",
+                                        conf_threshold=0.25,
+                                    )
+                                    cls._yolo_format = "openvino_gpu"
+                                    return cls._yolo
+                                except Exception as e:
+                                    logger.warning(f"Intel GPU load failed for {ov_model}: {e}")
+
+                    # Priority 2: NVIDIA CUDA
                     if USE_CUDA:
-                        # Use PyTorch with NVIDIA CUDA
+                        from ultralytics import YOLO
                         logger.info(f"Loading YOLO with NVIDIA CUDA ({CUDA_NAME})")
                         cls._yolo = YOLO(model_path)
                         cls._yolo.to('cuda')
                         cls._yolo_format = "pytorch_cuda"
-                    elif USE_INTEL_GPU and os.path.exists(cls.YOLO_OPENVINO_INT8):
-                        # Use OpenVINO INT8 model (CPU optimized, Intel GPU not directly supported by PyTorch)
-                        logger.info(f"Loading YOLO with OpenVINO INT8 (Intel optimized)")
-                        cls._yolo = YOLO(cls.YOLO_OPENVINO_INT8)
-                        cls._yolo_format = "openvino_int8"
-                    elif USE_INTEL_GPU and os.path.exists(cls.YOLO_OPENVINO_FP32):
-                        logger.info(f"Loading YOLO with OpenVINO FP32 (Intel optimized)")
-                        cls._yolo = YOLO(cls.YOLO_OPENVINO_FP32)
-                        cls._yolo_format = "openvino_fp32"
-                    elif USE_INTEL_GPU:
-                        # Intel GPU detected but no OpenVINO model - use PyTorch CPU
-                        # Note: PyTorch doesn't support Intel GPU directly, use CPU
-                        logger.info(f"Intel GPU detected but using CPU (export to OpenVINO for GPU acceleration)")
-                        cls._yolo = YOLO(model_path)
-                        cls._yolo_format = "pytorch_cpu"
-                    elif os.path.exists(cls.YOLO_OPENVINO_INT8):
+                        return cls._yolo
+
+                    # Priority 3: OpenVINO CPU (still faster than PyTorch)
+                    from ultralytics import YOLO
+                    if os.path.exists(cls.YOLO_OPENVINO_INT8):
                         logger.info("Loading YOLO with OpenVINO INT8 (CPU)")
                         cls._yolo = YOLO(cls.YOLO_OPENVINO_INT8)
                         cls._yolo_format = "openvino_int8_cpu"
@@ -247,8 +262,7 @@ class Services:
                         cls._yolo = YOLO(cls.YOLO_OPENVINO_FP32)
                         cls._yolo_format = "openvino_fp32_cpu"
                     else:
-                        logger.info("Loading YOLO PyTorch model (CPU)")
-                        logger.info("  Tip: Run 'python export_openvino.py --int8' for speedup")
+                        logger.info("Loading YOLO PyTorch (CPU) - export to OpenVINO for speedup")
                         cls._yolo = YOLO(model_path)
                         cls._yolo_format = "pytorch_cpu"
 
@@ -359,6 +373,70 @@ class Services:
         logger.info("All models loaded")
 
     @classmethod
+    def warmup_models(cls, source_lang: str = "ja") -> Dict[str, float]:
+        """
+        Run warmup inference on all models to eliminate cold-start latency.
+        Call this once at application startup.
+
+        Returns:
+            Dict of model names and their warmup times in ms
+        """
+        timings = {}
+
+        # Create dummy image (640x640 is typical YOLO input)
+        dummy_np = np.zeros((640, 640, 3), dtype=np.uint8)
+        dummy_pil = Image.fromarray(dummy_np)
+
+        # Warmup YOLO
+        logger.info("Warming up YOLO model...")
+        t0 = time.time()
+        yolo = cls.get_yolo()
+        if yolo:
+            try:
+                yolo(dummy_np, verbose=False)
+                timings["yolo"] = int((time.time() - t0) * 1000)
+                logger.info(f"YOLO warmup: {timings['yolo']}ms")
+            except Exception as e:
+                logger.warning(f"YOLO warmup failed: {e}")
+
+        # Warmup OSB YOLO
+        logger.info("Warming up OSB YOLO model...")
+        t0 = time.time()
+        osb_yolo = cls.get_osb_yolo()
+        if osb_yolo:
+            try:
+                osb_yolo(dummy_np, verbose=False)
+                timings["osb_yolo"] = int((time.time() - t0) * 1000)
+                logger.info(f"OSB YOLO warmup: {timings['osb_yolo']}ms")
+            except Exception as e:
+                logger.warning(f"OSB YOLO warmup failed: {e}")
+
+        # Warmup OCR
+        logger.info("Warming up OCR model...")
+        t0 = time.time()
+        ocr = cls.get_hybrid_ocr()
+        if ocr:
+            try:
+                ocr.read(dummy_pil, lang=source_lang)
+                timings["ocr"] = int((time.time() - t0) * 1000)
+                logger.info(f"OCR warmup: {timings['ocr']}ms")
+            except Exception as e:
+                logger.warning(f"OCR warmup failed: {e}")
+
+        # Warmup Translator (just initialize, no API call)
+        logger.info("Warming up Translator...")
+        t0 = time.time()
+        translator = cls.get_translator()
+        if translator:
+            timings["translator"] = int((time.time() - t0) * 1000)
+            logger.info(f"Translator warmup: {timings['translator']}ms")
+
+        total = sum(timings.values())
+        logger.info(f"Model warmup complete: {total}ms total")
+
+        return timings
+
+    @classmethod
     def reset(cls) -> None:
         """
         Reset all singleton instances (for testing).
@@ -395,6 +473,7 @@ class Services:
         """
         Get OSB YOLO model instance (singleton).
         Detects text outside speech bubbles: SFX, narration, onomatopoeia.
+        Priority: OpenVINO GPU > OpenVINO CPU > PyTorch
 
         Returns:
             YOLO model or None if model file not found
@@ -402,37 +481,52 @@ class Services:
         if cls._osb_yolo is None:
             with cls._osb_yolo_lock:
                 if cls._osb_yolo is None:
-                    if not os.path.exists(cls.OSB_YOLO_MODEL):
-                        logger.warning(
-                            f"OSB YOLO model not found at {cls.OSB_YOLO_MODEL}. "
-                            "OSB detection will be disabled. "
-                            "Download the model to enable this feature."
-                        )
-                        return None
+                    # Try OpenVINO GPU first (5-10x faster)
+                    if USE_INTEL_GPU and os.path.exists(cls.OSB_YOLO_OPENVINO):
+                        try:
+                            from openvino_yolo import OpenVINOYOLO
+                            logger.info("Loading OSB YOLO on Intel GPU (fastest)")
+                            cls._osb_yolo = OpenVINOYOLO(
+                                model_path=cls.OSB_YOLO_OPENVINO,
+                                device="GPU",
+                                conf_threshold=0.5,
+                            )
+                            cls._osb_yolo_format = "openvino_gpu"
+                            return cls._osb_yolo
+                        except Exception as e:
+                            logger.warning(f"Failed to load on GPU, falling back: {e}")
 
+                    # Try OpenVINO CPU (still faster than PyTorch)
                     from ultralytics import YOLO
 
-                    logger.info("Loading OSB YOLO model")
-                    try:
-                        cls._osb_yolo = YOLO(cls.OSB_YOLO_MODEL)
-                    except AttributeError as e:
-                        # Handle model compatibility issue with fuse()
-                        if "has no attribute 'bn'" in str(e):
-                            logger.warning("Model fuse() compatibility issue, loading without fuse")
+                    if os.path.exists(cls.OSB_YOLO_OPENVINO_INT8):
+                        logger.info("Loading OSB YOLO with OpenVINO INT8")
+                        cls._osb_yolo = YOLO(cls.OSB_YOLO_OPENVINO_INT8)
+                        cls._osb_yolo_format = "openvino_int8"
+                    elif os.path.exists(cls.OSB_YOLO_OPENVINO):
+                        logger.info("Loading OSB YOLO with OpenVINO FP32 (CPU)")
+                        cls._osb_yolo = YOLO(cls.OSB_YOLO_OPENVINO)
+                        cls._osb_yolo_format = "openvino_fp32"
+                    elif os.path.exists(cls.OSB_YOLO_MODEL):
+                        logger.info("Loading OSB YOLO PyTorch model (SLOW!)")
+                        try:
                             cls._osb_yolo = YOLO(cls.OSB_YOLO_MODEL)
-                            # Disable fuse to prevent errors
-                            if hasattr(cls._osb_yolo, 'model') and hasattr(cls._osb_yolo.model, 'fuse'):
-                                cls._osb_yolo.model.fuse = lambda verbose=False: cls._osb_yolo.model
-                        else:
-                            raise
+                        except AttributeError as e:
+                            if "has no attribute 'bn'" in str(e):
+                                logger.warning("Model fuse() issue, loading without fuse")
+                                cls._osb_yolo = YOLO(cls.OSB_YOLO_MODEL)
+                                if hasattr(cls._osb_yolo, 'model') and hasattr(cls._osb_yolo.model, 'fuse'):
+                                    cls._osb_yolo.model.fuse = lambda verbose=False: cls._osb_yolo.model
+                            else:
+                                raise
+                        cls._osb_yolo_format = "pytorch"
 
-                    # Use GPU if available
-                    if USE_CUDA:
-                        cls._osb_yolo.to('cuda')
-                        logger.info("OSB YOLO loaded with CUDA")
-                    elif USE_INTEL_GPU:
-                        # Note: PyTorch doesn't support Intel GPU directly, use CPU
-                        logger.info("OSB YOLO loaded (CPU - export to OpenVINO for Intel GPU)")
+                        if USE_CUDA:
+                            cls._osb_yolo.to('cuda')
+                            logger.info("OSB YOLO loaded with CUDA")
+                    else:
+                        logger.warning(f"OSB YOLO model not found. OSB detection disabled.")
+                        return None
 
         return cls._osb_yolo
 

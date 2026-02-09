@@ -1,14 +1,23 @@
 import logging
 import os
 import asyncio
-from typing import Optional, List
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Optional, List, Tuple, ClassVar
 
 import httpx
 from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
-load_dotenv()
+# Load .env from project root (parent of translator directory)
+_env_path = Path(__file__).parent.parent / ".env"
+if _env_path.exists():
+    load_dotenv(_env_path)
+else:
+    load_dotenv()  # Fallback to current directory
 
 # Check if aiohttp is available
 try:
@@ -179,6 +188,53 @@ DEFAULT_STYLE_HINT = (
 )
 
 
+# =============================================================================
+# TTL Cache for Translation Results
+# =============================================================================
+
+class TTLCache:
+    """Thread-safe LRU cache with TTL expiration."""
+
+    def __init__(self, maxsize: int = 5000, ttl: int = 3600):
+        self.maxsize = maxsize
+        self.ttl = ttl
+        self._cache: OrderedDict[str, Tuple[str, float]] = OrderedDict()
+        self._lock = threading.RLock()
+
+    def get(self, key: str) -> Optional[str]:
+        with self._lock:
+            if key not in self._cache:
+                return None
+            value, timestamp = self._cache[key]
+            if time.time() - timestamp > self.ttl:
+                del self._cache[key]
+                return None
+            # Move to end (LRU)
+            self._cache.move_to_end(key)
+            return value
+
+    def set(self, key: str, value: str) -> None:
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+            self._cache[key] = (value, time.time())
+            # Evict oldest if over capacity
+            while len(self._cache) > self.maxsize:
+                self._cache.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._cache)
+
+
+# Global cache instance
+_translation_cache = TTLCache(maxsize=5000, ttl=3600)
+
+
 
 class MangaTranslator:
     def __init__(
@@ -196,7 +252,8 @@ class MangaTranslator:
         self.model = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
         self.base_url = api_url or os.getenv("GEMINI_API_URL", DEFAULT_API_URL)
         self.timeout = timeout_seconds
-        self._cache: dict[str, str] = {}
+        # Use shared TTL cache instead of instance-level dict
+        self._cache = _translation_cache
 
     def translate(self, text: str, source_lang: Optional[str] = None, target_lang: Optional[str] = None) -> str:
         """
@@ -217,14 +274,16 @@ class MangaTranslator:
         tgt = target_lang or self.target
         clean_text = self._preprocess_text(text)
         cache_key = self._make_cache_key(clean_text, src, tgt)
-        if cache_key in self._cache:
-            return self._cache[cache_key]
+        cached_result = self._cache.get(cache_key)
+        if cached_result is not None:
+            logger.debug("Cache hit for translation: %s...", clean_text[:30])
+            return cached_result
 
         prompt = self._build_prompt(clean_text, src, tgt)
 
         try:
             translated = self._call_gemini(prompt)
-            self._cache[cache_key] = translated
+            self._cache.set(cache_key, translated)
             return translated
         except Exception as exc:
             logger.warning("Gemini translation failed: %s", exc)
@@ -252,8 +311,10 @@ class MangaTranslator:
         for i, text in enumerate(texts):
             clean_text = self._preprocess_text(text)
             cache_key = self._make_cache_key(clean_text, src, tgt)
-            if cache_key in self._cache:
-                results[i] = self._cache[cache_key]
+            cached_result = self._cache.get(cache_key)
+            if cached_result is not None:
+                logger.debug("Cache hit for batch item %d: %s...", i, clean_text[:30])
+                results[i] = cached_result
             else:
                 missing_texts.append(clean_text)
                 missing_idx.append(i)
@@ -271,7 +332,7 @@ class MangaTranslator:
                     idx = missing_idx[i]
                     results[idx] = translated
                     cache_key = self._make_cache_key(missing_texts[i], src, tgt)
-                    self._cache[cache_key] = translated
+                    self._cache.set(cache_key, translated)
                 return [r or "" for r in results]
         except Exception as exc:
             logger.warning("Gemini batch translation failed: %s", exc)
@@ -394,8 +455,85 @@ class MangaTranslator:
 class AsyncTranslator:
     """
     Async translator for batch processing with concurrent API requests.
-    Uses aiohttp for non-blocking HTTP calls.
+    Uses aiohttp for non-blocking HTTP calls with connection pooling.
     """
+
+    # Per-loop session storage to avoid cross-event-loop issues
+    # Key: id(event_loop), Value: (session, lock)
+    _loop_sessions: ClassVar[dict] = {}
+
+    @classmethod
+    async def get_session_for_loop(cls) -> "aiohttp.ClientSession":
+        """
+        Get or create session for the CURRENT event loop.
+
+        IMPORTANT: Each event loop gets its own session to avoid the bug where
+        a session created in one event loop becomes corrupted when that loop closes.
+        This was causing batch 2+ to fail (session from batch 1's closed loop).
+        """
+        loop = asyncio.get_event_loop()
+        loop_id = id(loop)
+
+        # Clean up dead loop sessions (loops that have been closed)
+        dead_loops = [lid for lid in cls._loop_sessions if lid != loop_id]
+        for lid in dead_loops:
+            try:
+                old_session, _ = cls._loop_sessions.pop(lid, (None, None))
+                if old_session and not old_session.closed:
+                    # Can't await close for dead loop, just let it be garbage collected
+                    pass
+            except Exception:
+                pass
+
+        if loop_id not in cls._loop_sessions:
+            # Create new session for this event loop
+            connector = aiohttp.TCPConnector(
+                limit=20,  # Total connection limit
+                limit_per_host=10,  # Per-host limit
+                keepalive_timeout=60,  # Keep connections alive
+                enable_cleanup_closed=True,
+            )
+            timeout = aiohttp.ClientTimeout(total=30, connect=10)
+            session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=timeout
+            )
+            lock = asyncio.Lock()
+            cls._loop_sessions[loop_id] = (session, lock)
+            logger.debug(f"Created new aiohttp session for event loop {loop_id}")
+
+        session, _ = cls._loop_sessions[loop_id]
+
+        # Check if session was closed
+        if session.closed:
+            connector = aiohttp.TCPConnector(
+                limit=20,
+                limit_per_host=10,
+                keepalive_timeout=60,
+                enable_cleanup_closed=True,
+            )
+            timeout = aiohttp.ClientTimeout(total=30, connect=10)
+            session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=timeout
+            )
+            lock = cls._loop_sessions[loop_id][1]
+            cls._loop_sessions[loop_id] = (session, lock)
+            logger.debug(f"Recreated closed session for event loop {loop_id}")
+
+        return session
+
+    @classmethod
+    async def close_session_for_loop(cls) -> None:
+        """Close the session for the current event loop."""
+        loop = asyncio.get_event_loop()
+        loop_id = id(loop)
+
+        if loop_id in cls._loop_sessions:
+            session, _ = cls._loop_sessions.pop(loop_id)
+            if session and not session.closed:
+                await session.close()
+                logger.debug(f"Closed session for event loop {loop_id}")
 
     def __init__(
         self,
@@ -410,7 +548,8 @@ class AsyncTranslator:
         self.base_url = api_url or os.getenv("GEMINI_API_URL", DEFAULT_API_URL)
         self.timeout = timeout_seconds
         self.max_concurrent = max_concurrent
-        self._cache: dict[str, str] = {}
+        # Use shared TTL cache instead of instance-level dict
+        self._cache = _translation_cache
 
     def _build_url(self) -> str:
         base = self.base_url.rstrip("/")
@@ -468,8 +607,10 @@ class AsyncTranslator:
 
         # Check cache first
         cache_key = self._make_cache_key(text, source_lang, target_lang)
-        if cache_key in self._cache:
-            return self._cache[cache_key]
+        cached_result = self._cache.get(cache_key)
+        if cached_result is not None:
+            logger.debug("Cache hit for async translation: %s...", text[:30])
+            return cached_result
 
         text_preview = text[:40].replace('\n', ' ')
         last_error = None
@@ -503,7 +644,7 @@ class AsyncTranslator:
                             data = await response.json()
                             result = self._extract_text(data)
                             if result:
-                                self._cache[cache_key] = result
+                                self._cache.set(cache_key, result)
                                 return result
                             else:
                                 logger.warning(f"Empty response for: {text_preview}...")
@@ -564,7 +705,7 @@ class AsyncTranslator:
     ) -> List[str]:
         """
         Translate multiple texts concurrently.
-        Uses semaphore to limit concurrent requests.
+        Uses semaphore to limit concurrent requests and shared session for connection pooling.
         """
         if not AIOHTTP_AVAILABLE:
             # Fallback to sync translator
@@ -580,12 +721,13 @@ class AsyncTranslator:
 
         semaphore = asyncio.Semaphore(self.max_concurrent)
 
-        async with aiohttp.ClientSession() as session:
-            tasks = [
-                self.translate_one_async(session, text, source_lang, target_lang, semaphore)
-                for text in texts
-            ]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+        # Use per-loop session to avoid cross-event-loop corruption
+        session = await self.get_session_for_loop()
+        tasks = [
+            self.translate_one_async(session, text, source_lang, target_lang, semaphore)
+            for text in texts
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
 
         # Handle any exceptions
         final_results = []

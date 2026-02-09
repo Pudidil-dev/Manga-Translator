@@ -203,13 +203,16 @@ class HybridOCR:
         logger.info("OCR engines loaded (EasyOCR will load on first use)")
 
 
-# Singleton instance
+# Singleton instance with thread-safe initialization
 _hybrid_ocr_instance = None
+_hybrid_ocr_lock = Lock()
 
 
 def get_hybrid_ocr() -> HybridOCR:
-    """Get singleton HybridOCR instance."""
+    """Get singleton HybridOCR instance (thread-safe)."""
     global _hybrid_ocr_instance
     if _hybrid_ocr_instance is None:
-        _hybrid_ocr_instance = HybridOCR()
+        with _hybrid_ocr_lock:
+            if _hybrid_ocr_instance is None:
+                _hybrid_ocr_instance = HybridOCR()
     return _hybrid_ocr_instance

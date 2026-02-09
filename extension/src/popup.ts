@@ -14,6 +14,10 @@ interface Settings {
   useInpainting: boolean;
   inpaintMethod: 'opencv' | 'canvas';
   renderText: boolean;
+  // Font settings
+  fontScale: number;
+  minFontSize: number;
+  maxFontSize: number;
 }
 
 // DOM Elements
@@ -29,6 +33,12 @@ const inpaintMethodGroup = document.getElementById('inpaintMethodGroup') as HTML
 const useSamEl = document.getElementById('useSam') as HTMLInputElement;
 const useAdvancedEl = document.getElementById('useAdvanced') as HTMLInputElement;
 const renderTextEl = document.getElementById('renderText') as HTMLInputElement;
+
+// Font settings
+const fontScaleEl = document.getElementById('fontScale') as HTMLInputElement;
+const fontScaleValueEl = document.getElementById('fontScaleValue') as HTMLSpanElement;
+const minFontSizeEl = document.getElementById('minFontSize') as HTMLInputElement;
+const maxFontSizeEl = document.getElementById('maxFontSize') as HTMLInputElement;
 
 // Actions
 const translateBtn = document.getElementById('translateBtn') as HTMLButtonElement;
@@ -61,6 +71,12 @@ async function loadSettings() {
     useAdvancedEl.checked = settings.useAdvanced ?? false;
     renderTextEl.checked = settings.renderText ?? true;
 
+    // Font settings
+    fontScaleEl.value = String(settings.fontScale ?? 1.0);
+    fontScaleValueEl.textContent = String(settings.fontScale ?? 1.0);
+    minFontSizeEl.value = String(settings.minFontSize ?? 8);
+    maxFontSizeEl.value = String(settings.maxFontSize ?? 24);
+
     updateInpaintMethodVisibility();
   }
 }
@@ -78,6 +94,10 @@ async function saveSettings() {
     useSam: useSamEl.checked,
     useAdvanced: useAdvancedEl.checked,
     renderText: renderTextEl.checked,
+    // Font settings
+    fontScale: parseFloat(fontScaleEl.value) || 1.0,
+    minFontSize: parseInt(minFontSizeEl.value) || 8,
+    maxFontSize: parseInt(maxFontSizeEl.value) || 24,
   };
   await chrome.runtime.sendMessage({ action: 'saveSettings', data: settings });
 }
@@ -237,6 +257,14 @@ inpaintMethodEl.addEventListener('change', saveSettings);
 useSamEl.addEventListener('change', saveSettings);
 useAdvancedEl.addEventListener('change', saveSettings);
 renderTextEl.addEventListener('change', saveSettings);
+
+// Font settings
+fontScaleEl.addEventListener('input', () => {
+  fontScaleValueEl.textContent = fontScaleEl.value;
+  saveSettings();
+});
+minFontSizeEl.addEventListener('change', saveSettings);
+maxFontSizeEl.addEventListener('change', saveSettings);
 
 // Initialize
 advancedContent.style.display = 'none';

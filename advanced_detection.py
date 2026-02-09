@@ -22,6 +22,14 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 
+# Auto-detect GPU for inference
+USE_CUDA = torch.cuda.is_available()
+DEVICE = 'cuda' if USE_CUDA else 'cpu'
+if USE_CUDA:
+    logger.info(f"Advanced Detection: Using CUDA GPU: {torch.cuda.get_device_name(0)}")
+else:
+    logger.info("Advanced Detection: Using CPU")
+
 # Detection Parameters
 IOA_THRESHOLD = 0.50  # 50% IoA threshold for conjoined bubble detection
 SAM_MASK_THRESHOLD = 0.5  # SAM2 mask binarization threshold
@@ -370,7 +378,7 @@ def _expand_boxes_with_osb_text(
         return primary_boxes
 
     try:
-        osb_results = osb_model(image, conf=confidence, verbose=False, device='cpu')[0]
+        osb_results = osb_model(image, conf=confidence, verbose=False, device=DEVICE)[0]
         osb_boxes = (
             osb_results.boxes.xyxy
             if osb_results.boxes is not None
@@ -556,7 +564,7 @@ class AdvancedDetector:
         # Run primary YOLO detection
         try:
             primary_results = self._primary_model(
-                image_cv, conf=confidence, verbose=False, device='cpu'
+                image_cv, conf=confidence, verbose=False, device=DEVICE
             )[0]
             primary_boxes = (
                 primary_results.boxes.xyxy
@@ -595,7 +603,7 @@ class AdvancedDetector:
         if conjoined_detection and self._secondary_model is not None:
             try:
                 secondary_results = self._secondary_model(
-                    image_cv, conf=conjoined_confidence, verbose=False, device='cpu'
+                    image_cv, conf=conjoined_confidence, verbose=False, device=DEVICE
                 )[0]
                 secondary_boxes = (
                     secondary_results.boxes.xyxy

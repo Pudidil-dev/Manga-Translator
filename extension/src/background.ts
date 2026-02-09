@@ -17,6 +17,10 @@ interface Settings {
   renderText: boolean;
   // Batch settings
   batchSize: number;
+  // Font settings
+  fontScale: number;
+  minFontSize: number;
+  maxFontSize: number;
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -32,6 +36,10 @@ const DEFAULT_SETTINGS: Settings = {
   renderText: true,
   // Batch settings
   batchSize: 4,
+  // Font settings
+  fontScale: 1.0,
+  minFontSize: 8,
+  maxFontSize: 24,
 };
 
 interface BatchImageData {
@@ -49,6 +57,10 @@ interface BatchRequest {
   use_sam: boolean;
   use_advanced: boolean;
   render_text: boolean;
+  // Font settings
+  font_scale?: number;
+  min_font_size?: number;
+  max_font_size?: number;
 }
 
 interface TranslateRequest {
@@ -158,6 +170,10 @@ async function translateImage(settings: Settings, data: {
         inpaint_method: data.inpaintMethod || settings.inpaintMethod,
         render_text: data.renderText ?? settings.renderText,
         return_image: true,
+        // Font settings
+        font_scale: settings.fontScale,
+        min_font_size: settings.minFontSize,
+        max_font_size: settings.maxFontSize,
       }),
     });
 
@@ -201,6 +217,10 @@ async function translateBatch(settings: Settings, data: BatchRequest) {
         use_sam: data.use_sam ?? settings.useSam,
         use_advanced: data.use_advanced ?? settings.useAdvanced,
         render_text: data.render_text ?? settings.renderText,
+        // Font settings
+        font_scale: data.font_scale ?? settings.fontScale,
+        min_font_size: data.min_font_size ?? settings.minFontSize,
+        max_font_size: data.max_font_size ?? settings.maxFontSize,
       }),
     });
 

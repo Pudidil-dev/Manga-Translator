@@ -1,11 +1,26 @@
 """Add translated text to speech bubbles."""
 
+import os
 from typing import Union
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 import numpy as np
 import textwrap
 import cv2
+
+
+def _safe_load_font(font_path: Union[str, Path, None], size: int) -> ImageFont.FreeTypeFont:
+    """Safely load font with fallback to default."""
+    try:
+        if font_path and os.path.exists(str(font_path)):
+            return ImageFont.truetype(str(font_path), size=size)
+        else:
+            return ImageFont.load_default(size=size)
+    except Exception:
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:
+            return ImageFont.load_default()
 
 
 def add_text(
@@ -48,7 +63,7 @@ def add_text(
         wrapped_text = textwrap.fill(text, width=int(w * wrapping_ratio),
                                      break_long_words=False)
 
-        font = ImageFont.truetype(font_path, size=font_size)
+        font = _safe_load_font(font_path, size=font_size)
         lines = wrapped_text.split('\n') if wrapped_text else []
         total_text_height = len(lines) * line_height
         max_line_width = max((draw.textlength(line, font=font) for line in lines), default=0)

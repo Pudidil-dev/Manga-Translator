@@ -1,3 +1,11 @@
+from pathlib import Path
+from dotenv import load_dotenv
+
+# Load .env file from project root BEFORE any other imports
+_env_path = Path(__file__).parent / ".env"
+if _env_path.exists():
+    load_dotenv(_env_path)
+
 from flask import Flask, render_template, request, redirect
 from flask_cors import CORS
 from detect_bubbles import detect_bubbles
@@ -6,6 +14,8 @@ from add_text import add_text
 from services import Services
 from api_extension import extension_api
 from api_unified import register_unified_api
+from api_fast import register_fast_api
+from api_parallel import register_parallel_api
 from PIL import Image
 import numpy as np
 import base64
@@ -25,12 +35,14 @@ CORS(app, resources={
     r"/health": {"origins": "*"},
     r"/v1/*": {"origins": "*"},
     r"/v2/*": {"origins": "*"},
-    r"/api/*": {"origins": "*"}  # Unified API
+    r"/api/*": {"origins": "*"}  # Unified API + Fast API + Parallel API
 })
 
 # Register API blueprints
 app.register_blueprint(extension_api)  # Legacy V1/V2 APIs
-register_unified_api(app)  # New unified API at /api/translate
+register_unified_api(app)  # Unified API at /api/translate
+register_fast_api(app)     # Fast API at /api/fast/*
+register_parallel_api(app) # Parallel API at /api/parallel/*
 
 MODEL_PATH = "model/model.pt"
 
@@ -40,6 +52,10 @@ logger.info("Preloading models...")
 try:
     Services.preload_all()
     logger.info("Models loaded!")
+    # Warmup models to eliminate cold-start latency
+    logger.info("Warming up models...")
+    warmup_timings = Services.warmup_models()
+    logger.info(f"Model warmup complete: {warmup_timings}")
 except Exception as e:
     logger.warning(f"Preload failed (will load on first request): {e}")
     logger.warning("If you see numpy errors, try: pip install 'numpy<2.0'")
