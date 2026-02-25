@@ -251,9 +251,24 @@ class MangaTranslator:
         self.api_key = api_key or os.getenv("GEMINI_API_KEY", "")
         self.model = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
         self.base_url = api_url or os.getenv("GEMINI_API_URL", DEFAULT_API_URL)
+        base_lower = self.base_url.lower()
+        self.is_openai_compatible = (
+            "chat/completions" in base_lower
+            or "/responses" in base_lower
+        )
         self.timeout = timeout_seconds
         # Use shared TTL cache instead of instance-level dict
         self._cache = _translation_cache
+
+    def _uses_openai_protocol(self) -> bool:
+        if self.is_openai_compatible:
+            return True
+        base = self.base_url.rstrip("/").lower()
+        return (
+            self.model.startswith("gpt-")
+            and "/v1beta" not in base
+            and "/v1/" not in base
+        )
 
     def translate(self, text: str, source_lang: Optional[str] = None, target_lang: Optional[str] = None) -> str:
         """
@@ -380,23 +395,42 @@ class MangaTranslator:
 
     def _call_gemini(self, prompt: str) -> str:
         url = self._build_url()
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 512},
-        }
+        if self._uses_openai_protocol():
+            payload = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2,
+                "max_completion_tokens": 512,
+            }
+        else:
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 512},
+            }
 
         with httpx.Client(timeout=self.timeout) as client:
-            response = client.post(url, json=payload)
+            headers = {}
+            if self._uses_openai_protocol() and self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            response = client.post(url, json=payload, headers=headers)
+            if response.status_code >= 400:
+                detail = response.text[:220].replace("\n", " ")
+                logger.warning("Gemini API error %s detail=%s", response.status_code, detail)
             response.raise_for_status()
             data = response.json()
 
-        text = self._extract_text(data)
+        text = self._extract_text(data, self._uses_openai_protocol())
         if not text:
             raise ValueError("Empty response from Gemini API.")
         return text
 
     def _build_url(self) -> str:
         base = self.base_url.rstrip("/")
+        if self.is_openai_compatible:
+            return base
+        # Fallback for OpenAI-compatible local gateway with root base URL + GPT model.
+        if self.model.startswith("gpt-") and "/v1beta" not in base and "/v1/" not in base:
+            return f"{base}/v1/chat/completions"
         if "/v1beta" in base or "/v1/" in base:
             url = f"{base}/{self.model}:generateContent"
         else:
@@ -410,7 +444,26 @@ class MangaTranslator:
         return f"{source_lang}:{target_lang}:{text}"
 
     @staticmethod
-    def _extract_text(data: dict) -> str:
+    def _extract_text(data: dict, is_openai_compatible: bool) -> str:
+        if is_openai_compatible:
+            choices = data.get("choices", [])
+            if choices:
+                message = choices[0].get("message", {})
+                content = message.get("content", "")
+                if isinstance(content, str):
+                    return content.strip()
+                if isinstance(content, list):
+                    parts = [
+                        part.get("text", "")
+                        for part in content
+                        if isinstance(part, dict)
+                    ]
+                    return "\n".join([p for p in parts if p]).strip()
+            output_text = data.get("output_text", "")
+            if isinstance(output_text, str):
+                return output_text.strip()
+            return ""
+
         candidates = data.get("candidates", [])
         if not candidates:
             return ""
@@ -546,13 +599,33 @@ class AsyncTranslator:
         self.api_key = api_key or os.getenv("GEMINI_API_KEY", "")
         self.model = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
         self.base_url = api_url or os.getenv("GEMINI_API_URL", DEFAULT_API_URL)
+        base_lower = self.base_url.lower()
+        self.is_openai_compatible = (
+            "chat/completions" in base_lower
+            or "/responses" in base_lower
+        )
         self.timeout = timeout_seconds
         self.max_concurrent = max_concurrent
         # Use shared TTL cache instead of instance-level dict
         self._cache = _translation_cache
 
+    def _uses_openai_protocol(self) -> bool:
+        if self.is_openai_compatible:
+            return True
+        base = self.base_url.rstrip("/").lower()
+        return (
+            self.model.startswith("gpt-")
+            and "/v1beta" not in base
+            and "/v1/" not in base
+        )
+
     def _build_url(self) -> str:
         base = self.base_url.rstrip("/")
+        if self.is_openai_compatible:
+            return base
+        # Fallback for OpenAI-compatible local gateway with root base URL + GPT model.
+        if self.model.startswith("gpt-") and "/v1beta" not in base and "/v1/" not in base:
+            return f"{base}/v1/chat/completions"
         if "/v1beta" in base or "/v1/" in base:
             url = f"{base}/{self.model}:generateContent"
         else:
@@ -578,7 +651,26 @@ class AsyncTranslator:
         )
 
     @staticmethod
-    def _extract_text(data: dict) -> str:
+    def _extract_text(data: dict, is_openai_compatible: bool) -> str:
+        if is_openai_compatible:
+            choices = data.get("choices", [])
+            if choices:
+                message = choices[0].get("message", {})
+                content = message.get("content", "")
+                if isinstance(content, str):
+                    return content.strip()
+                if isinstance(content, list):
+                    parts = [
+                        part.get("text", "")
+                        for part in content
+                        if isinstance(part, dict)
+                    ]
+                    return "\n".join([p for p in parts if p]).strip()
+            output_text = data.get("output_text", "")
+            if isinstance(output_text, str):
+                return output_text.strip()
+            return ""
+
         candidates = data.get("candidates", [])
         if not candidates:
             return ""
@@ -626,23 +718,35 @@ class AsyncTranslator:
 
             async with semaphore:
                 prompt = self._build_prompt(text, source_lang, target_lang)
-                payload = {
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.2, "maxOutputTokens": 512},
-                }
+                if self._uses_openai_protocol():
+                    payload = {
+                        "model": self.model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.2,
+                        "max_completion_tokens": 512,
+                    }
+                else:
+                    payload = {
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 512},
+                    }
                 url = self._build_url()
 
                 try:
                     # Increase timeout for retries
                     timeout = self.timeout * (1 + attempt * 0.5)
+                    headers = None
+                    if self._uses_openai_protocol() and self.api_key:
+                        headers = {"Authorization": f"Bearer {self.api_key}"}
                     async with session.post(
                         url,
                         json=payload,
+                        headers=headers,
                         timeout=aiohttp.ClientTimeout(total=timeout)
                     ) as response:
                         if response.status == 200:
                             data = await response.json()
-                            result = self._extract_text(data)
+                            result = self._extract_text(data, self._uses_openai_protocol())
                             if result:
                                 self._cache.set(cache_key, result)
                                 return result
@@ -664,7 +768,10 @@ class AsyncTranslator:
                             should_retry = True
                             continue
                         else:
-                            logger.warning(f"Gemini API error {response.status} for: {text_preview}...")
+                            detail = (await response.text())[:220].replace("\n", " ")
+                            logger.warning(
+                                f"Gemini API error {response.status} for: {text_preview}... detail={detail}"
+                            )
                             return text
 
                 except asyncio.TimeoutError:
