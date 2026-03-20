@@ -16,6 +16,8 @@ Manga translation tool dengan AI-powered text detection, OCR, dan translation.
 - **Translation Cache**: Cache untuk mempercepat terjemahan berulang
 - **Browser Extension**: Chrome/Edge extension dengan interactive settings
 
+---
+
 ## Quick Start
 
 ### 1. Installation
@@ -34,8 +36,11 @@ python -m venv .venv
 # Linux/Mac:
 source .venv/bin/activate
 
-# Install dependencies + download models
-python download_models.py
+# Install dependencies
+pip install -r requirements.txt
+
+# Download models
+python utils/downloader.py all
 ```
 
 ### 2. Setup Environment
@@ -53,18 +58,73 @@ GEMINI_MODEL=gemini-2.0-flash
 ### 3. Run Server
 
 ```bash
-python app.py
+python main.py
 ```
 
 Server berjalan di `http://localhost:5000`
 
 ---
 
+## Project Structure
+
+```
+manga-translator/
+├── main.py                      # ← Entry point utama
+│
+├── api/                         # HTTP Routes / Controllers
+│   ├── routes_core.py           # UI routes (/ dan /translate)
+│   ├── routes_unified.py        # Unified API (/api/translate)
+│   ├── routes_extension.py      # Legacy API (V1/V2)
+│   ├── routes_fast.py           # Fast API (/api/fast/*)
+│   └── routes_parallel.py       # Parallel API (/api/parallel/*)
+│
+├── core/                        # Konfigurasi & Utilities
+│   ├── config.py                # Dataclass configs + language maps
+│   └── cache.py                 # LRU + SQLite translation cache
+│
+├── services/                    # Business Logic & AI Models
+│   ├── manager.py               # Singleton model loader
+│   ├── pipeline/
+│   │   ├── base.py              # Pipeline utama
+│   │   ├── fast.py              # Fast pipeline
+│   │   ├── ultra.py             # Ultra pipeline
+│   │   └── workers.py           # Parallel workers
+│   ├── translation/
+│   │   └── translator.py        # MangaTranslator (Gemini)
+│   ├── image_processing/
+│   │   ├── cleaning.py          # Advanced cleaning
+│   │   ├── inpainting.py        # Text removal / inpainting
+│   │   ├── detect_bubbles.py    # YOLO bubble detection
+│   │   ├── process_bubble.py    # Bubble processor
+│   │   └── bubble_split.py      # Bubble splitter
+│   ├── detection/
+│   │   ├── text_detector.py     # Advanced SAM2 detection
+│   │   ├── yolo.py              # OpenVINO YOLO
+│   │   └── osb.py               # Outside Speech Bubble detector
+│   ├── ocr/
+│   │   └── hybrid.py            # Hybrid OCR (MangaOCR + EasyOCR)
+│   └── rendering/
+│       ├── smart_text.py        # Smart text renderer
+│       └── add_text.py          # Text overlay helper
+│
+├── utils/                       # Helper scripts
+│   ├── downloader.py            # Download models
+│   └── exporter.py              # Export ke OpenVINO
+│
+├── models/                      # (Reserved) Request/Response schemas
+├── model/                       # ML model weights
+├── fonts/                       # Font assets
+├── templates/                   # Flask HTML templates
+├── static/                      # CSS/JS assets
+├── extension/                   # Browser extension
+└── backup/                      # File lama sebelum refactor (bisa dihapus)
+```
+
+---
+
 ## API Usage
 
 ### Unified API (`/api/translate`)
-
-Single endpoint dengan feature toggles:
 
 ```bash
 curl -X POST http://localhost:5000/api/translate \
@@ -143,38 +203,26 @@ npm run build
 ### Install
 
 1. Buka `chrome://extensions`
-2. Enable "Developer mode"
-3. Click "Load unpacked"
+2. Enable **Developer mode**
+3. Click **Load unpacked**
 4. Select folder `extension/dist`
-
-### Settings
-
-Extension popup menyediakan checkbox untuk setiap feature:
-
-| Setting | Description |
-|---------|-------------|
-| OSB Detection | Deteksi teks di luar bubble |
-| Inpainting | Hapus teks original |
-| Inpaint Method | OpenCV (clean) / Canvas (fast) |
-| SAM2 Masks | Segmentasi bubble presisi |
-| Advanced Detection | Dual-YOLO untuk bubble conjoined |
-| Render Text | Tampilkan teks terjemahan |
 
 ---
 
-## Supported Languages
+## Download Models
 
-**Source (OCR):**
-| Code | Language | Engine |
-|------|----------|--------|
-| `ja` | Japanese | MangaOCR |
-| `ko` | Korean | EasyOCR |
-| `zh` | Chinese (Simplified) | EasyOCR |
-| `zh-tw` | Chinese (Traditional) | EasyOCR |
-| `en` | English | EasyOCR |
+```bash
+# Cek status model
+python utils/downloader.py status
 
-**Target (Translation):**
-`id`, `en`, `es`, `fr`, `de`, `pt`, `ru`, `vi`, `th`, `ar`, `hi`, `it`, `ms`, `tr`
+# Download semua model
+python utils/downloader.py all
+
+# Download spesifik
+python utils/downloader.py yolo
+python utils/downloader.py manga_ocr
+python utils/downloader.py sam
+```
 
 ---
 
@@ -184,28 +232,11 @@ Extension popup menyediakan checkbox untuk setiap feature:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `GEMINI_API_KEY` | Gemini API key | Required |
+| `GEMINI_API_KEY` | Gemini API key | **Required** |
 | `GEMINI_MODEL` | Model name | `gemini-2.0-flash` |
 | `HOST` | Server host | `0.0.0.0` |
 | `PORT` | Server port | `5000` |
 | `OCR_WORKERS` | Parallel OCR threads | `4` |
-
----
-
-## Download Models
-
-```bash
-# Check status
-python download_models.py status
-
-# Download all models
-python download_models.py all
-
-# Download specific
-python download_models.py yolo
-python download_models.py manga_ocr
-python download_models.py sam
-```
 
 ---
 
@@ -225,26 +256,19 @@ docker run -d \
 
 ---
 
-## Project Structure
+## Supported Languages
 
-```
-manga-translator/
-├── app.py                  # Flask entry point
-├── api_unified.py          # Unified API (/api/translate)
-├── api_extension.py        # Legacy API (V1/V2)
-├── services.py             # Model services
-├── detect_bubbles.py       # YOLO detection
-├── ocr_hybrid.py           # Multi-language OCR
-├── osb_detection.py        # Outside-bubble detection
-├── inpainting.py           # Text removal
-├── translator/             # Translation module
-├── extension/              # Browser extension
-│   ├── src/                # TypeScript source
-│   ├── public/             # Static files
-│   └── dist/               # Built extension
-├── model/                  # Downloaded models
-└── requirements.txt
-```
+**Source (OCR):**
+| Code | Language | Engine |
+|------|----------|--------|
+| `ja` | Japanese | MangaOCR |
+| `ko` | Korean | EasyOCR |
+| `zh` | Chinese (Simplified) | EasyOCR |
+| `zh-tw` | Chinese (Traditional) | EasyOCR |
+| `en` | English | EasyOCR |
+
+**Target (Translation):**
+`id`, `en`, `es`, `fr`, `de`, `pt`, `ru`, `vi`, `th`, `ar`, `hi`, `it`, `ms`, `tr`
 
 ---
 
@@ -258,7 +282,7 @@ manga-translator/
 ### OCR lambat
 ```bash
 # Kurangi workers jika memory terbatas
-export OCR_WORKERS=2
+OCR_WORKERS=2 python main.py
 ```
 
 ### numpy conflict
